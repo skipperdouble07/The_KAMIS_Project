@@ -1,0 +1,8 @@
+{
+  "_comment": "Offline source built from the sample exports in the repo root. Product IDs come from the project brief (site screenshots). 'complete' is false when only some of the product's pages were exported.",
+  "products": [
+    {"product_id": 1, "name": "Dry Maize", "complete": false, "pages": ["../Market Prices - Dry Maize.xls"]},
+    {"product_id": 3, "name": "Wheat", "complete": true, "pages": ["../Market Prices - Wheat.xls", "../Market Prices - Wheat 2.xls", "../Market Prices - Wheat 3.xls"]},
+    {"product_id": 4, "name": "Rice", "complete": false, "pages": ["../Market Prices - Rice.xls"]}
+  ]
+}

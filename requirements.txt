@@ -1,0 +1,7 @@
+# Runtime dependencies of the kamis_pipeline package (Airflow image adds these on top of Airflow).
+openpyxl>=3.1,<4
+requests>=2.31,<3
+beautifulsoup4>=4.12,<5
+psycopg2-binary>=2.9,<3
+pyspark==3.5.5
+# Optional fallback when plain HTTP export does not work: pip install playwright && playwright install chromium
