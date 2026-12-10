@@ -141,10 +141,21 @@ def add_dq_flags(df: DataFrame) -> DataFrame:
     return df.withColumn("dq_flag", F.when(flag_text != "", flag_text)).withColumn("price_unit", price_unit)
 
 
-def build_batches(staged: DataFrame) -> dict:
-    """Split cleaned staging rows into fact rows and quarantine rows, plus counts for the audit."""
+def build_batches(staged: DataFrame, boundaries: DataFrame | None = None) -> dict:
+    """Split cleaned staging rows into fact rows and quarantine rows, plus counts for the audit.
+
+    `boundaries` (run_id, product_id, boundary_date): for runs that stopped before the last page,
+    the oldest date on their last page. Rows of that date may continue on the unfetched next page
+    (e.g. one of two conflicting variants), so they are not used; earlier runs' versions stay.
+    """
     cleaned = clean(staged).cache()
     valid = cleaned.where("key_valid")
+    if boundaries is not None:
+        b = boundaries.select("run_id", F.col("product_id").cast("int").alias("product_id"), "boundary_date")
+        valid = valid.join(
+            b, (valid.run_id == b.run_id) & (valid.product_id == b.product_id)
+            & (F.trim(valid.raw_date) == F.trim(b.boundary_date)), "left_anti",
+        )
     invalid = cleaned.where("NOT key_valid")
 
     candidates = latest_run_only(valid)
@@ -321,6 +332,19 @@ def read_staging(spark: SparkSession, opts: dict, run_id: str | None) -> DataFra
     return spark.read.format("jdbc").options(**opts).option("query", query).option("fetchsize", 10000).load()
 
 
+def read_boundaries(spark: SparkSession, opts: dict, run_id: str | None) -> DataFrame:
+    query = """
+        SELECT a.run_id, a.product_id, a.min_date AS boundary_date
+        FROM staging.load_audit a JOIN staging.run_product p USING (run_id, product_id)
+        WHERE NOT p.all_pages AND a.min_date IS NOT NULL
+          AND a.source_page = (SELECT max(x.source_page) FROM staging.load_audit x
+                               WHERE x.run_id = a.run_id AND x.product_id = a.product_id)
+    """
+    if run_id is not None:
+        query += " AND a.run_id = '" + run_id.replace("'", "''") + "'"
+    return spark.read.format("jdbc").options(**opts).option("query", query).load()
+
+
 def apply_batches(pg: dict, audit_run_id: str, scope: str, counts: dict) -> dict:
     import psycopg2
 
@@ -396,7 +420,7 @@ def run(run_id: str | None, rebuild: bool) -> dict:
     spark = build_spark()
     try:
         staged = read_staging(spark, opts, None if rebuild else run_id)
-        batches = build_batches(staged)
+        batches = build_batches(staged, read_boundaries(spark, opts, None if rebuild else run_id))
         write = {"mode": "overwrite"}
         batches["fact"].write.format("jdbc").options(**opts).option("dbtable", BATCH_FACT).save(**write)
         batches["quarantine"].write.format("jdbc").options(**opts).option("dbtable", BATCH_QUARANTINE).save(**write)
