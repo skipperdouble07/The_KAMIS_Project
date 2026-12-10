@@ -1,0 +1,72 @@
+"""Integration tests against PostgreSQL (set KAMIS_TEST_PG_DSN)."""
+
+from kamis_pipeline.config import Config
+from kamis_pipeline.extract import FixtureSource, Product, read_export
+from kamis_pipeline.load_staging import load_page
+from kamis_pipeline.plan import plan_product_pages
+from kamis_pipeline.quality import run_checks
+from tests.conftest import WHEAT_PAGES
+
+
+def _count(conn, sql, params=()):
+    with conn, conn.cursor() as cur:
+        cur.execute(sql, params)
+        return cur.fetchone()[0]
+
+
+def test_staging_preserves_duplicates_and_reload_is_idempotent(pg_conn, run_id):
+    for page, path in enumerate(WHEAT_PAGES, start=1):
+        load_page(pg_conn, read_export(path), 3, page, run_id, str(path))
+    assert _count(pg_conn, "SELECT count(*) FROM staging.kamis_market_prices") == 6926
+    distinct = _count(pg_conn, """SELECT count(*) FROM (SELECT DISTINCT commodity, classification, grade, sex,
+        market, wholesale, retail, supply_volume, county, "date" FROM staging.kamis_market_prices) d""")
+    assert distinct == 6559
+
+    # retrying a page replaces it instead of appending
+    load_page(pg_conn, read_export(WHEAT_PAGES[1]), 3, 2, run_id, "retry")
+    assert _count(pg_conn, "SELECT count(*) FROM staging.kamis_market_prices") == 6926
+    assert _count(pg_conn, "SELECT count(*) FROM staging.kamis_market_prices WHERE source_file = 'retry'") == 3000
+
+    # raw values are unchanged
+    with pg_conn.cursor() as cur:
+        cur.execute("""SELECT retail, supply_volume FROM staging.kamis_market_prices
+                       WHERE run_id = %s AND source_page = 3 AND source_row = 1""", (run_id,))
+        assert cur.fetchone() == (" - ", None)
+
+    # a later run stages the same records again; that is expected
+    load_page(pg_conn, read_export(WHEAT_PAGES[0]), 3, 1, run_id + "_next", "next")
+    assert _count(pg_conn, "SELECT count(*) FROM staging.kamis_market_prices") == 9926
+
+
+def test_plan_backfill_and_incremental(pg_conn, run_id, tmp_path):
+    cfg = Config(source="fixtures", raw_dir=tmp_path)
+    src = FixtureSource(cfg)
+    wheat = Product(3, "Wheat")
+    slices = plan_product_pages(pg_conn, src, cfg, wheat, "backfill", run_id)
+    assert [s["page"] for s in slices] == [1, 2, 3]
+    for s in slices:
+        load_page(pg_conn, read_export(WHEAT_PAGES[s["page"] - 1]), 3, s["page"], run_id, "f")
+
+    # last loaded date is 2026-12-09 and page 1 has older rows -> only page 1
+    inc = plan_product_pages(pg_conn, src, cfg, wheat, "incremental", run_id + "_inc")
+    assert [s["page"] for s in inc] == [1]
+    assert (tmp_path / "product=3").exists()
+
+
+def test_quality_checks_on_staging(pg_conn, run_id, tmp_path):
+    cfg = Config(source="fixtures", raw_dir=tmp_path)
+    plan_product_pages(pg_conn, FixtureSource(cfg), cfg, Product(3, "Wheat"), "backfill", run_id)
+    for page, path in enumerate(WHEAT_PAGES, start=1):
+        load_page(pg_conn, read_export(path), 3, page, run_id, str(path))
+    results = {r.name: r for r in run_checks(pg_conn, run_id, 3000)}
+    for name in ("all_planned_pages_loaded", "export_vs_staging_row_counts", "no_empty_pages",
+                 "dates_descending_within_page", "pages_contiguous_and_descending",
+                 "only_last_page_short", "last_page_short"):
+        assert results[name].ok, results[name]
+    assert not results["transform_ran"].ok  # transform has not run yet
+
+    # simulate a page lost between export and staging
+    with pg_conn, pg_conn.cursor() as cur:
+        cur.execute("DELETE FROM staging.kamis_market_prices WHERE run_id = %s AND source_page = 2 AND source_row <= 5", (run_id,))
+    results = {r.name: r for r in run_checks(pg_conn, run_id, 3000)}
+    assert not results["export_vs_staging_row_counts"].ok

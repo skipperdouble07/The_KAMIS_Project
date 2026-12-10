@@ -1,0 +1,98 @@
+# Local development stack: Airflow (LocalExecutor) with Spark in local mode, the Airflow
+# metadata database, and a separate PostgreSQL holding the staging and warehouse schemas.
+x-airflow: &airflow
+  build:
+    context: .
+    dockerfile: docker/Dockerfile
+  image: kamis-airflow:local
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-db:5432/airflow
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__PARALLELISM: "8"
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-change-me-local-only}
+    AIRFLOW_CONN_KAMIS_POSTGRES: postgresql://kamis:${KAMIS_DB_PASSWORD:-kamis}@kamis-db:5432/kamis
+    PYTHONPATH: /opt/kamis
+    KAMIS_PROJECT_DIR: /opt/kamis
+    KAMIS_SOURCE: ${KAMIS_SOURCE:-fixtures}
+    KAMIS_RAW_DIR: /opt/kamis-data/raw
+    KAMIS_PAGE_URL_TEMPLATE: ${KAMIS_PAGE_URL_TEMPLATE:-}
+    KAMIS_EXPORT_URL_TEMPLATE: ${KAMIS_EXPORT_URL_TEMPLATE:-}
+    KAMIS_MAX_PARALLEL_PAGES: ${KAMIS_MAX_PARALLEL_PAGES:-3}
+    SPARK_MASTER: ${SPARK_MASTER:-local[2]}
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./:/opt/kamis
+    - kamis-raw:/opt/kamis-data
+    - airflow-logs:/opt/airflow/logs
+  depends_on:
+    airflow-db:
+      condition: service_healthy
+    kamis-db:
+      condition: service_healthy
+
+services:
+  airflow-db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes: [airflow-db:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 5s
+      retries: 20
+
+  kamis-db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: kamis
+      POSTGRES_PASSWORD: ${KAMIS_DB_PASSWORD:-kamis}
+      POSTGRES_DB: kamis
+    ports: ["${KAMIS_DB_PORT:-5433}:5432"]
+    volumes: [kamis-db:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "kamis"]
+      interval: 5s
+      retries: 20
+
+  airflow-init:
+    <<: *airflow
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        set -e
+        airflow db migrate
+        airflow users create --role Admin --username "$${AIRFLOW_ADMIN_USER:-admin}" \
+          --password "$${AIRFLOW_ADMIN_PASSWORD:-admin}" --firstname KAMIS --lastname Admin \
+          --email admin@example.com || true
+        airflow pools set kamis_http "$${KAMIS_MAX_PARALLEL_PAGES:-3}" "Concurrent requests to the KAMIS site"
+    restart: "no"
+
+  airflow-webserver:
+    <<: *airflow
+    command: webserver
+    ports: ["${AIRFLOW_PORT:-8080}:8080"]
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 15s
+      retries: 20
+
+  airflow-scheduler:
+    <<: *airflow
+    command: scheduler
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+volumes:
+  airflow-db:
+  kamis-db:
+  kamis-raw:
+  airflow-logs:
