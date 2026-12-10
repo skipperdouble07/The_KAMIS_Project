@@ -131,13 +131,11 @@ Reads staging over JDBC (only the current run's rows, or everything with `--rebu
 - **Business key:** product, classification, grade, sex, market, county, date.
 - **Latest version wins:** per key, only rows from the most recent run (by `loaded_at`) that staged
   it are used. Rerunning an older run never overwrites or re-quarantines keys a newer run owns.
-- **Boundary date of a partial run is held back:** when a run stopped before the last page
-  (incremental, or a partial source), rows dated the oldest date on its last page may continue on
-  the next page, so that run's rows for that date are not used; earlier runs' versions stay.
 - **Exact duplicates** collapse to one row (`duplicate_count` keeps how many source rows there were).
-- **Same key, different values** (e.g. two supply volumes) are **not guessed**: every variant goes
-  to `warehouse.quarantine_market_price` (`reason = conflicting_values`) and the key is left out of
-  the fact table until a rule is agreed. Rows with a missing/unparseable key column go to quarantine
+- **Same key, different values** (e.g. two supply volumes) are treated as duplicates: the variant
+  the source lists first (lowest page, row) is the fact, flagged `duplicate_key`; the others are
+  dropped from the facts and kept for audit in `warehouse.quarantine_market_price`
+  (`reason = duplicate_key_dropped`). Rows with a missing/unparseable key column go to quarantine
   with `reason = invalid_key`.
 - **Suspect values are flagged, not dropped**, in `dq_flag` (comma-separated):
   `no_price`, `non_positive_price`, `negative_supply_volume`, `wholesale_gt_retail`,
@@ -154,7 +152,7 @@ Reads staging over JDBC (only the current run's rows, or everything with `--rebu
 | `dim_market` | market, county |
 | `dim_date` | yyyymmdd key, calendar attributes |
 | `fact_market_price` | dimension keys, `wholesale_price`/`wholesale_unit`, `retail_price`/`retail_unit`, `price_unit`, `supply_volume`, `dq_flag`, `duplicate_count`, lineage (`run_id`, `source_page`, `source_row`, `source_loaded_at`) |
-| `quarantine_market_price` | rows held back (conflicting values / invalid key) with lineage |
+| `quarantine_market_price` | rows kept out of the facts (dropped duplicate-key variants / invalid key) with lineage |
 | `transform_audit` | per-run counts used by the DQ checks |
 
 Facts are upserted on the business key, and an update only applies when the incoming row is at
@@ -166,7 +164,7 @@ Error level (fail the run): every planned page loaded; rows read from each expor
 rows in staging; no empty pages; dates descending within each page and across page boundaries;
 only the last page may have fewer than 3000 rows, and when every page of a product was fetched the
 last page must have fewer than 3000; the transform read every staged row; business keys = fact
-rows + conflicting keys; fact and quarantine row counts match the transform.
+rows; fact and quarantine row counts match the transform.
 Info level: dedup summary and counts per `dq_flag`.
 
 ## Running locally
@@ -253,12 +251,9 @@ The integration tests drop and recreate the `staging` and `warehouse` schemas: p
 - **Sort stability while paging:** if new rows are published during a backfill, page boundaries
   shift. Rows then appear twice (collapsed as duplicates) or, in the worst case, are skipped
   until the next run; the page-boundary DQ check catches order breaks but not every shift.
-- **Rule for same-key rows with different values** is not agreed; they wait in quarantine. In the
-  sample files this is common: 140 keys (447 rows, about 3.5% of rows) have two or more rows for the
-  same product, classification, market and date with different prices or supply volumes, usually
-  on adjacent rows (e.g. Dry Maize, Ahero, 2026-03-03: supply 2000 vs 25000 at the same prices).
-  They may be separate traders' reports; averaging, keeping the first row, or adding a row number
-  to the key are all possible rules.
+- **Same-key rows with different values** are common in the sample files: 140 keys (447 rows, about
+  3.5% of rows), usually adjacent (e.g. Dry Maize, Ahero, 2026-03-03: supply 2000 vs 25000). Agreed
+  rule: keep the first listed variant, drop the rest (kept for audit in quarantine).
 - **Units:** only `Kg` seen so far; other products may use other units (flagged `unit_not_kg`).
 - **Retention and location of raw files** (local volume vs object storage) to be decided.
 - **Refresh time:** latest data seen is dated the previous day; the 06:00 EAT schedule is a guess.

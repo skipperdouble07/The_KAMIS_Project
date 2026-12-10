@@ -113,7 +113,7 @@ def run_checks(conn, run_id: str, per_page: int) -> list[CheckResult]:
             cur,
             """
             SELECT staging_rows, candidate_rows, distinct_rows, business_keys, fact_rows,
-                   fact_rows_applied, conflict_keys, invalid_key_rows, quarantine_rows, flagged_rows
+                   fact_rows_applied, duplicate_keys, invalid_key_rows, quarantine_rows, flagged_rows
             FROM warehouse.transform_audit WHERE run_id = %s
             """,
             (run_id,),
@@ -122,12 +122,12 @@ def run_checks(conn, run_id: str, per_page: int) -> list[CheckResult]:
             add(CheckResult("transform_ran", False, "no warehouse.transform_audit row for this run"))
         else:
             (staging_rows, candidates, distinct, keys, fact_rows, applied,
-             conflict_keys, invalid_rows, quarantine_rows, flagged) = t[0]
+             duplicate_keys, invalid_rows, quarantine_rows, flagged) = t[0]
             staged = _rows(cur, "SELECT count(*) FROM staging.kamis_market_prices WHERE run_id = %s", (run_id,))[0][0]
             add(CheckResult("transform_read_all_staged_rows", staging_rows == staged,
                             f"staging has {staged} rows for the run, transform read {staging_rows}"))
-            add(CheckResult("keys_accounted_for", keys == fact_rows + conflict_keys,
-                            f"business keys {keys} = fact {fact_rows} + conflicting {conflict_keys}"))
+            add(CheckResult("keys_accounted_for", keys == fact_rows,
+                            f"business keys {keys} = fact rows {fact_rows}"))
             in_fact = _rows(cur, "SELECT count(*) FROM warehouse.fact_market_price WHERE run_id = %s", (run_id,))[0][0]
             # A later run (by staging load time) may already own some of this run's keys.
             newer = _rows(
@@ -147,7 +147,7 @@ def run_checks(conn, run_id: str, per_page: int) -> list[CheckResult]:
                             f"quarantine rows from this run {in_q}, expected {quarantine_rows}"))
             add(CheckResult("dedup_summary", True,
                             f"staged {staging_rows}, latest-run rows {candidates}, distinct {distinct}, "
-                            f"exact duplicates collapsed {candidates - distinct}, conflicting keys {conflict_keys}, "
+                            f"exact duplicates collapsed {candidates - distinct}, keys with dropped duplicates {duplicate_keys}, "
                             f"invalid-key rows {invalid_rows}", "info"))
             flags = _rows(
                 cur,

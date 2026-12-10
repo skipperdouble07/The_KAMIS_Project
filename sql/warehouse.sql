@@ -58,8 +58,8 @@ CREATE TABLE IF NOT EXISTS warehouse.fact_market_price (
 
 CREATE INDEX IF NOT EXISTS ix_fact_market_price_run ON warehouse.fact_market_price (run_id);
 
--- Rows that could not be loaded into the fact table without guessing:
--- 'conflicting_values': same business key, different values, in the same (latest) run.
+-- Rows kept out of the fact table:
+-- 'duplicate_key_dropped': same business key, different values; the first listed variant is the fact.
 -- 'invalid_key': a business-key column (e.g. date) is missing or unparseable.
 CREATE TABLE IF NOT EXISTS warehouse.quarantine_market_price (
     product_id        integer NOT NULL,
@@ -97,7 +97,7 @@ CREATE TABLE IF NOT EXISTS warehouse.transform_audit (
     business_keys     bigint NOT NULL,
     fact_rows         bigint NOT NULL,      -- clean keys sent to the fact upsert
     fact_rows_applied bigint NOT NULL,      -- rows actually inserted/updated (older versions are skipped)
-    conflict_keys     bigint NOT NULL,
+    duplicate_keys    bigint NOT NULL,      -- keys with several variants (first kept, rest dropped)
     invalid_key_rows  bigint NOT NULL,
     quarantine_rows   bigint NOT NULL,
     flagged_rows      bigint NOT NULL,

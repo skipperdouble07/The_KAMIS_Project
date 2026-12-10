@@ -141,37 +141,36 @@ def add_dq_flags(df: DataFrame) -> DataFrame:
     return df.withColumn("dq_flag", F.when(flag_text != "", flag_text)).withColumn("price_unit", price_unit)
 
 
-def build_batches(staged: DataFrame, boundaries: DataFrame | None = None) -> dict:
+def build_batches(staged: DataFrame) -> dict:
     """Split cleaned staging rows into fact rows and quarantine rows, plus counts for the audit.
 
-    `boundaries` (run_id, product_id, boundary_date): for runs that stopped before the last page,
-    the oldest date on their last page. Rows of that date may continue on the unfetched next page
-    (e.g. one of two conflicting variants), so they are not used; earlier runs' versions stay.
+    Same business key with different values (duplicate keys): the variant listed first by the
+    source (lowest source_page, source_row) goes to the fact table, flagged `duplicate_key`; the
+    other variants are dropped from the facts and kept in quarantine as `duplicate_key_dropped`.
     """
     cleaned = clean(staged).cache()
     valid = cleaned.where("key_valid")
-    if boundaries is not None:
-        b = boundaries.select("run_id", F.col("product_id").cast("int").alias("product_id"), "boundary_date")
-        valid = valid.join(
-            b, (valid.run_id == b.run_id) & (valid.product_id == b.product_id)
-            & (F.trim(valid.raw_date) == F.trim(b.boundary_date)), "left_anti",
-        )
     invalid = cleaned.where("NOT key_valid")
 
     candidates = latest_run_only(valid)
     distinct = collapse_exact_duplicates(candidates).cache()
-    n_per_key = F.count(F.lit(1)).over(Window.partitionBy(*KEY_COLS))
-    distinct = add_dq_flags(distinct.withColumn("variants", n_per_key))
+    by_key = Window.partitionBy(*KEY_COLS)
+    distinct = add_dq_flags(
+        distinct.withColumn("variants", F.count(F.lit(1)).over(by_key))
+        .withColumn("variant_rank", F.row_number().over(by_key.orderBy("source_page", "source_row")))
+    )
+    dup_flag = F.concat_ws(",", F.col("dq_flag"), F.when(F.col("variants") > 1, F.lit("duplicate_key")))
+    distinct = distinct.withColumn("dq_flag", F.when(dup_flag != "", dup_flag))
 
-    fact = distinct.where("variants = 1").drop("variants", "parse_issues")
-    conflicts = distinct.where("variants > 1").withColumn("reason", F.lit("conflicting_values"))
+    fact = distinct.where("variant_rank = 1").drop("variants", "variant_rank", "parse_issues")
+    dropped = distinct.where("variant_rank > 1").withColumn("reason", F.lit("duplicate_key_dropped"))
     invalid_rows = add_dq_flags(
         collapse_exact_duplicates(invalid, ["raw_date"]).withColumn("reason", F.lit("invalid_key"))
     )
     quarantine_cols = KEY_COLS + ["product_name", "raw_date"] + VALUE_COLS + [
         "reason", "dq_flag", "duplicate_count", "run_id", "source_page", "source_row", "source_loaded_at"
     ]
-    quarantine = conflicts.withColumn("raw_date", F.date_format("price_date", "yyyy-MM-dd")).select(
+    quarantine = dropped.withColumn("raw_date", F.date_format("price_date", "yyyy-MM-dd")).select(
         *quarantine_cols
     ).unionByName(invalid_rows.select(*quarantine_cols))
 
@@ -180,7 +179,7 @@ def build_batches(staged: DataFrame, boundaries: DataFrame | None = None) -> dic
         "candidate_rows": candidates.count(),
         "distinct_rows": distinct.count(),
         "business_keys": distinct.select(*KEY_COLS).distinct().count(),
-        "conflict_keys": conflicts.select(*KEY_COLS).distinct().count(),
+        "duplicate_keys": distinct.where("variants > 1").select(*KEY_COLS).distinct().count(),
         "invalid_key_rows": invalid.count(),
     }
     return {"fact": fact, "quarantine": quarantine, "counts": counts}
@@ -199,14 +198,10 @@ APPLY_SQL = {
 
         INSERT INTO warehouse.dim_classification (classification, grade, sex)
         SELECT DISTINCT classification, grade, sex FROM warehouse._batch_fact
-        UNION SELECT DISTINCT classification, grade, sex FROM warehouse._batch_quarantine
-            WHERE reason = 'conflicting_values'
         ON CONFLICT DO NOTHING;
 
         INSERT INTO warehouse.dim_market (market, county)
         SELECT DISTINCT market, county FROM warehouse._batch_fact
-        UNION SELECT DISTINCT market, county FROM warehouse._batch_quarantine
-            WHERE reason = 'conflicting_values'
         ON CONFLICT DO NOTHING;
 
         INSERT INTO warehouse.dim_date
@@ -215,21 +210,6 @@ APPLY_SQL = {
                extract(isodow FROM d), extract(week FROM d)
         FROM (SELECT DISTINCT price_date AS d FROM warehouse._batch_fact) x
         ON CONFLICT DO NOTHING;
-    """,
-    # A newer run has conflicting values for a key: the older fact row is no longer current.
-    "drop_superseded_facts": """
-        DELETE FROM warehouse.fact_market_price f
-        USING (
-            SELECT q.product_id, c.classification_id, m.market_id,
-                   to_char(q.price_date, 'YYYYMMDD')::int AS date_key, max(q.source_loaded_at) AS loaded_at
-            FROM warehouse._batch_quarantine q
-            JOIN warehouse.dim_classification c USING (classification, grade, sex)
-            JOIN warehouse.dim_market m USING (market, county)
-            WHERE q.reason = 'conflicting_values'
-            GROUP BY 1, 2, 3, 4
-        ) k
-        WHERE f.product_id = k.product_id AND f.classification_id = k.classification_id
-          AND f.market_id = k.market_id AND f.date_key = k.date_key AND f.source_loaded_at < k.loaded_at
     """,
     "upsert_facts": """
         INSERT INTO warehouse.fact_market_price (
@@ -243,12 +223,6 @@ APPLY_SQL = {
         FROM warehouse._batch_fact b
         JOIN warehouse.dim_classification c USING (classification, grade, sex)
         JOIN warehouse.dim_market m USING (market, county)
-        WHERE NOT EXISTS (
-            SELECT 1 FROM warehouse.quarantine_market_price q
-            WHERE q.reason = 'conflicting_values' AND q.source_loaded_at > b.source_loaded_at
-              AND q.product_id = b.product_id AND q.classification = b.classification
-              AND q.grade = b.grade AND q.sex = b.sex AND q.market = b.market
-              AND q.county = b.county AND q.price_date = b.price_date)
         ON CONFLICT (product_id, classification_id, market_id, date_key) DO UPDATE SET
             wholesale_price = EXCLUDED.wholesale_price, wholesale_unit = EXCLUDED.wholesale_unit,
             retail_price = EXCLUDED.retail_price, retail_unit = EXCLUDED.retail_unit,
@@ -265,16 +239,10 @@ APPLY_SQL = {
                UNION SELECT DISTINCT run_id FROM warehouse._batch_fact) r
         WHERE q.run_id = r.run_id;
 
-        -- keys whose latest version is now clean, or conflicting again in a newer run
+        -- dropped variants of keys that a newer run has loaded again
         DELETE FROM warehouse.quarantine_market_price q
-        USING (
-            SELECT product_id, classification, grade, sex, market, county, price_date, source_loaded_at
-            FROM warehouse._batch_fact
-            UNION ALL
-            SELECT product_id, classification, grade, sex, market, county, price_date, source_loaded_at
-            FROM warehouse._batch_quarantine WHERE reason = 'conflicting_values'
-        ) b
-        WHERE q.reason = 'conflicting_values' AND q.source_loaded_at < b.source_loaded_at
+        USING warehouse._batch_fact b
+        WHERE q.reason = 'duplicate_key_dropped' AND q.source_loaded_at < b.source_loaded_at
           AND q.product_id = b.product_id AND q.classification = b.classification
           AND q.grade = b.grade AND q.sex = b.sex AND q.market = b.market
           AND q.county = b.county AND q.price_date = b.price_date;
@@ -287,14 +255,8 @@ APPLY_SQL = {
             wholesale_price, wholesale_unit, retail_price, retail_unit, supply_volume, reason, dq_flag,
             duplicate_count, run_id, source_page, source_row, source_loaded_at
         FROM warehouse._batch_quarantine b
-        -- rerun of an older run: skip keys that a newer run already loaded (clean or conflicting)
+        -- rerun of an older run: skip keys that a newer run already loaded
         WHERE NOT EXISTS (
-            SELECT 1 FROM warehouse.quarantine_market_price q
-            WHERE q.reason = 'conflicting_values' AND q.source_loaded_at > b.source_loaded_at
-              AND q.product_id = b.product_id AND q.classification = b.classification
-              AND q.grade = b.grade AND q.sex = b.sex AND q.market = b.market
-              AND q.county = b.county AND q.price_date = b.price_date)
-          AND NOT EXISTS (
             SELECT 1 FROM warehouse.fact_market_price f
             JOIN warehouse.dim_classification c ON c.classification_id = f.classification_id
             JOIN warehouse.dim_market m ON m.market_id = f.market_id
@@ -332,19 +294,6 @@ def read_staging(spark: SparkSession, opts: dict, run_id: str | None) -> DataFra
     return spark.read.format("jdbc").options(**opts).option("query", query).option("fetchsize", 10000).load()
 
 
-def read_boundaries(spark: SparkSession, opts: dict, run_id: str | None) -> DataFrame:
-    query = """
-        SELECT a.run_id, a.product_id, a.min_date AS boundary_date
-        FROM staging.load_audit a JOIN staging.run_product p USING (run_id, product_id)
-        WHERE NOT p.all_pages AND a.min_date IS NOT NULL
-          AND a.source_page = (SELECT max(x.source_page) FROM staging.load_audit x
-                               WHERE x.run_id = a.run_id AND x.product_id = a.product_id)
-    """
-    if run_id is not None:
-        query += " AND a.run_id = '" + run_id.replace("'", "''") + "'"
-    return spark.read.format("jdbc").options(**opts).option("query", query).load()
-
-
 def apply_batches(pg: dict, audit_run_id: str, scope: str, counts: dict) -> dict:
     import psycopg2
 
@@ -355,7 +304,6 @@ def apply_batches(pg: dict, audit_run_id: str, scope: str, counts: dict) -> dict
             if scope == "rebuild":
                 cur.execute("TRUNCATE warehouse.fact_market_price, warehouse.quarantine_market_price")
             cur.execute(APPLY_SQL["dims"])
-            cur.execute(APPLY_SQL["drop_superseded_facts"])
             cur.execute(APPLY_SQL["upsert_facts"])
             applied = cur.rowcount
             cur.execute(APPLY_SQL["refresh_quarantine"])
@@ -373,16 +321,16 @@ def apply_batches(pg: dict, audit_run_id: str, scope: str, counts: dict) -> dict
             cur.execute(
                 """
                 INSERT INTO warehouse.transform_audit (run_id, scope, staging_rows, candidate_rows,
-                    distinct_rows, business_keys, fact_rows, fact_rows_applied, conflict_keys,
+                    distinct_rows, business_keys, fact_rows, fact_rows_applied, duplicate_keys,
                     invalid_key_rows, quarantine_rows, flagged_rows)
                 VALUES (%(run_id)s, %(scope)s, %(staging_rows)s, %(candidate_rows)s, %(distinct_rows)s,
-                    %(business_keys)s, %(fact_rows)s, %(fact_rows_applied)s, %(conflict_keys)s,
+                    %(business_keys)s, %(fact_rows)s, %(fact_rows_applied)s, %(duplicate_keys)s,
                     %(invalid_key_rows)s, %(quarantine_rows)s, %(flagged_rows)s)
                 ON CONFLICT (run_id) DO UPDATE SET scope = EXCLUDED.scope,
                     staging_rows = EXCLUDED.staging_rows, candidate_rows = EXCLUDED.candidate_rows,
                     distinct_rows = EXCLUDED.distinct_rows, business_keys = EXCLUDED.business_keys,
                     fact_rows = EXCLUDED.fact_rows, fact_rows_applied = EXCLUDED.fact_rows_applied,
-                    conflict_keys = EXCLUDED.conflict_keys, invalid_key_rows = EXCLUDED.invalid_key_rows,
+                    duplicate_keys = EXCLUDED.duplicate_keys, invalid_key_rows = EXCLUDED.invalid_key_rows,
                     quarantine_rows = EXCLUDED.quarantine_rows, flagged_rows = EXCLUDED.flagged_rows,
                     finished_at = now()
                 """,
@@ -420,7 +368,7 @@ def run(run_id: str | None, rebuild: bool) -> dict:
     spark = build_spark()
     try:
         staged = read_staging(spark, opts, None if rebuild else run_id)
-        batches = build_batches(staged, read_boundaries(spark, opts, None if rebuild else run_id))
+        batches = build_batches(staged)
         write = {"mode": "overwrite"}
         batches["fact"].write.format("jdbc").options(**opts).option("dbtable", BATCH_FACT).save(**write)
         batches["quarantine"].write.format("jdbc").options(**opts).option("dbtable", BATCH_QUARANTINE).save(**write)
