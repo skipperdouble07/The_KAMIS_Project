@@ -384,8 +384,15 @@ def build_spark(app_name: str = "kamis_transform") -> SparkSession:
 
 
 def run(run_id: str | None, rebuild: bool) -> dict:
+    import psycopg2
+
     pg = pg_settings()
     opts = jdbc_options(pg)
+    # One transform at a time (read -> apply), so a rebuild can't apply a stale snapshot or
+    # share batch tables with a scheduled run. Held on its own session for the whole run.
+    lock_conn = psycopg2.connect(**pg)
+    lock_conn.autocommit = True
+    lock_conn.cursor().execute("SELECT pg_advisory_lock(hashtext('kamis_transform_run'))")
     spark = build_spark()
     try:
         staged = read_staging(spark, opts, None if rebuild else run_id)
@@ -400,6 +407,7 @@ def run(run_id: str | None, rebuild: bool) -> dict:
         return audit
     finally:
         spark.stop()
+        lock_conn.close()
 
 
 def main(argv=None) -> None:
