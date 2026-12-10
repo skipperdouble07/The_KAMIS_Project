@@ -23,9 +23,15 @@ def load_page(conn, export: ExportFile, product_id: int, page: int, run_id: str,
     from psycopg2.extras import execute_values
 
     with conn, conn.cursor() as cur:
+        # The run's version: when it was first planned (fixed before any page task starts, so
+        # parallel page loads agree), else when it first loaded data.
         cur.execute(
-            "SELECT coalesce(min(loaded_at), now()) FROM staging.kamis_market_prices WHERE run_id = %s",
-            (run_id,),
+            """
+            SELECT coalesce((SELECT min(recorded_at) FROM staging.run_product WHERE run_id = %s),
+                            (SELECT min(loaded_at) FROM staging.kamis_market_prices WHERE run_id = %s),
+                            now())
+            """,
+            (run_id, run_id),
         )
         run_loaded_at = cur.fetchone()[0]
         rows = [
@@ -75,6 +81,12 @@ def load_page(conn, export: ExportFile, product_id: int, page: int, run_id: str,
 def record_run_product(conn, run_id: str, product_id: int, product_name: str, mode: str,
                        pages_planned: int, all_pages: bool, last_loaded_date: str | None) -> None:
     with conn, conn.cursor() as cur:
+        # a re-planned (cleared) run may plan fewer pages: drop its slices beyond the plan
+        for table in ("staging.kamis_market_prices", "staging.load_audit"):
+            cur.execute(
+                f"DELETE FROM {table} WHERE run_id = %s AND product_id = %s AND source_page > %s",
+                (run_id, product_id, pages_planned),
+            )
         cur.execute(
             """
             INSERT INTO staging.run_product (run_id, product_id, product_name, mode, pages_planned,
@@ -83,20 +95,29 @@ def record_run_product(conn, run_id: str, product_id: int, product_name: str, mo
             ON CONFLICT (run_id, product_id) DO UPDATE SET
                 product_name = EXCLUDED.product_name, mode = EXCLUDED.mode,
                 pages_planned = EXCLUDED.pages_planned, all_pages = EXCLUDED.all_pages,
-                last_loaded_date = EXCLUDED.last_loaded_date, recorded_at = now()
+                last_loaded_date = EXCLUDED.last_loaded_date
             """,
             (run_id, product_id, product_name, mode, pages_planned, all_pages, last_loaded_date),
         )
 
 
 def last_loaded_date(conn, product_id: int, exclude_run_id: str) -> str | None:
-    """Latest well-formed date already staged for a product by earlier runs."""
-    with conn.cursor() as cur:
+    """Latest date staged for a product by earlier runs that loaded every page they planned.
+
+    Runs with failed pages are ignored so their gaps are refetched. When `exclude_run_id` is
+    being re-planned (cleared), only runs planned before it count.
+    """
+    with conn, conn.cursor() as cur:
         cur.execute(
             """
-            SELECT max(max_date) FROM staging.load_audit
-            WHERE product_id = %s AND run_id <> %s AND max_date IS NOT NULL
+            SELECT max(a.max_date)
+            FROM staging.load_audit a JOIN staging.run_product p USING (run_id, product_id)
+            WHERE a.product_id = %s AND a.run_id <> %s AND a.max_date IS NOT NULL
+              AND p.pages_planned = (SELECT count(*) FROM staging.load_audit x
+                                     WHERE x.run_id = p.run_id AND x.product_id = p.product_id)
+              AND p.recorded_at < coalesce(
+                    (SELECT min(recorded_at) FROM staging.run_product WHERE run_id = %s), 'infinity')
             """,
-            (product_id, exclude_run_id),
+            (product_id, exclude_run_id, exclude_run_id),
         )
         return cur.fetchone()[0]
