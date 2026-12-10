@@ -51,7 +51,7 @@ services:
       POSTGRES_USER: kamis
       POSTGRES_PASSWORD: ${KAMIS_DB_PASSWORD:-kamis}
       POSTGRES_DB: kamis
-    ports: ["${KAMIS_DB_PORT:-5433}:5432"]
+    ports: ["127.0.0.1:${KAMIS_DB_PORT:-5433}:5432"]
     volumes: [kamis-db:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "kamis"]
@@ -75,7 +75,7 @@ services:
   airflow-webserver:
     <<: *airflow
     command: webserver
-    ports: ["${AIRFLOW_PORT:-8080}:8080"]
+    ports: ["127.0.0.1:${AIRFLOW_PORT:-8080}:8080"]
     depends_on:
       airflow-init:
         condition: service_completed_successfully
