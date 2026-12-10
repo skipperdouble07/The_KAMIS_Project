@@ -374,10 +374,16 @@ def iter_pages_until_short(
 ) -> Iterable[tuple[int, Path, ExportFile]]:
     """Download pages from `start` until a page has fewer than per_page rows (the last page),
     or until stop_when(export) returns True."""
-    page = start
+    page, previous = start, None
     while True:
         path = download_export(product_id, page, dest_for_page(page), source=source)
         export = read_export(path)
+        if previous is not None and export.rows and export.sha256 == previous:
+            raise ExportValidationError(
+                f"product {product_id} page {page} is identical to page {page - 1}: the site may be "
+                "clamping out-of-range pages; check the page URL template"
+            )
+        previous = export.sha256
         yield page, path, export
         if len(export.rows) < per_page or (stop_when and stop_when(export)):
             return

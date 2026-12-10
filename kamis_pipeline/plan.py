@@ -54,8 +54,9 @@ def plan_product_pages(conn, source: Source, cfg: Config, product: Product, mode
             pages.append(page)
             if len(export.rows) < cfg.per_page:
                 reached_end = True
-            if page_count is not None and page >= page_count:
-                reached_end = len(export.rows) < cfg.per_page or not source.is_complete(pid)
+            # a partial source (fixtures) has no pages beyond the count; the live pager is only a
+            # hint, so keep fetching until a short page or an already-loaded date
+            if page_count is not None and page >= page_count and not source.is_complete(pid):
                 break
             if has_older_row(export):
                 break

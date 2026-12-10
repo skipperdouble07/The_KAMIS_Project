@@ -77,7 +77,9 @@ def run_checks(conn, run_id: str, per_page: int) -> list[CheckResult]:
     for row in audit:
         by_product.setdefault(row[0], []).append(row)
 
-    empty = [(r[0], r[1]) for r in audit if r[2] == 0]
+    # an empty page is only expected after a full final page (row count a multiple of per_page)
+    last_page = {r[0]: r[1] for r in audit}
+    empty = [(r[0], r[1]) for r in audit if r[2] == 0 and not (r[1] > 1 and r[1] == last_page[r[0]])]
     add(CheckResult("no_empty_pages", not empty, f"empty pages: {empty}"))
     not_desc = [(r[0], r[1]) for r in audit if r[5] is False]
     add(CheckResult("dates_descending_within_page", not not_desc, f"pages not sorted newest first: {not_desc}"))
