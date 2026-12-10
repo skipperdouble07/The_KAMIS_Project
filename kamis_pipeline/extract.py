@@ -21,7 +21,7 @@ from typing import Iterable, Protocol
 from urllib.parse import parse_qs, urljoin, urlparse
 
 from kamis_pipeline import EXPECTED_COLUMNS
-from kamis_pipeline.config import Config
+from kamis_pipeline.config import Config, format_url
 
 log = logging.getLogger(__name__)
 
@@ -145,29 +145,30 @@ def parse_products(html: str) -> list[Product]:
     return sorted(products.values(), key=lambda p: p.product_id)
 
 
-def page_locator(page_url_template: str) -> tuple[re.Pattern, bool]:
-    """Regex that extracts the paging number from a pager href, and whether it is a row offset.
+def page_locator(page_url_template: str) -> tuple[re.Pattern, bool, bool]:
+    """Regex that extracts the paging number from a pager href, whether it is a row offset, and
+    whether it is matched against the URL path (True) or the query string (False).
 
     Derived from the page URL template: the paging placeholder may sit in the path
     (/site/market/{offset}) or in the query string (?page={page}).
     """
     parsed = urlparse(page_url_template)
-    for placeholder, is_offset in (("{offset}", True), ("{page}", False)):
-        if placeholder in parsed.path:
-            prefix = parsed.path.split(placeholder)[0].replace("{base}", "")
-            return re.compile(r"^(?:.*?)" + re.escape(prefix) + r"(\d+)/?$"), is_offset
+    path = parsed.path.replace("{base}", "")
+    for placeholder, is_offset, sep in (("{offset_segment}", True, "/"), ("{offset}", True, ""), ("{page}", False, "")):
+        if placeholder in path:
+            prefix = path.split(placeholder)[0] + sep
+            return re.compile(re.escape(prefix) + r"(\d+)/?$"), is_offset, True
         for name, values in parse_qs(parsed.query).items():
             if values and values[0] == placeholder:
-                return re.compile(r"(?:^|&)" + re.escape(name) + r"=(\d+)(?:&|$)"), is_offset
-    raise ValueError(f"page URL template has no {{page}} or {{offset}} placeholder: {page_url_template}")
+                return re.compile(r"(?:^|&)" + re.escape(name) + r"=(\d+)(?:&|$)"), is_offset, False
+    raise ValueError(f"page URL template has no paging placeholder: {page_url_template}")
 
 
 def parse_page_count(html: str, page_url_template: str, per_page: int) -> int | None:
     """Highest page number linked from the pager, or None if there is no pager link."""
     from bs4 import BeautifulSoup
 
-    pattern, is_offset = page_locator(page_url_template)
-    in_path = "{" in urlparse(page_url_template).path.replace("{base}", "")
+    pattern, is_offset, in_path = page_locator(page_url_template)
     soup = BeautifulSoup(html, "html.parser")
     best = None
     for a in soup.find_all("a", href=True):
@@ -267,21 +268,7 @@ class HttpSource:
         return resp
 
     def page_url(self, product_id: int, page: int) -> str:
-        return self.cfg.page_url_template.format(
-            base=self.cfg.base_url,
-            product_id=product_id,
-            per_page=self.cfg.per_page,
-            page=page,
-            offset=(page - 1) * self.cfg.per_page,
-        )
-
-    def _page_param(self) -> tuple[str, bool]:
-        """Name of the paging query parameter in the template and whether it is an offset."""
-        query = parse_qs(urlparse(self.cfg.page_url_template).query)
-        for name, values in query.items():
-            if values and values[0] in ("{page}", "{offset}"):
-                return name, values[0] == "{offset}"
-        return "page", False
+        return format_url(self.cfg.page_url_template, self.cfg.base_url, product_id, page, self.cfg.per_page)
 
     def get_products(self) -> list[Product]:
         html = self._get(self.page_url(1, 1)).text
@@ -305,12 +292,8 @@ class HttpSource:
         if self.cfg.playwright != "always":
             try:
                 if self.cfg.export_url_template:
-                    url = self.cfg.export_url_template.format(
-                        base=self.cfg.base_url,
-                        product_id=product_id,
-                        per_page=self.cfg.per_page,
-                        page=page,
-                        offset=(page - 1) * self.cfg.per_page,
+                    url = format_url(
+                        self.cfg.export_url_template, self.cfg.base_url, product_id, page, self.cfg.per_page
                     )
                 else:
                     url = find_export_url(self._get(page_url).text, page_url)

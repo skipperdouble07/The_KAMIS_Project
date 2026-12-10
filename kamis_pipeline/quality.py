@@ -127,14 +127,21 @@ def run_checks(conn, run_id: str, per_page: int) -> list[CheckResult]:
             add(CheckResult("keys_accounted_for", keys == fact_rows + conflict_keys,
                             f"business keys {keys} = fact {fact_rows} + conflicting {conflict_keys}"))
             in_fact = _rows(cur, "SELECT count(*) FROM warehouse.fact_market_price WHERE run_id = %s", (run_id,))[0][0]
+            # A later run (by staging load time) may already own some of this run's keys.
             newer = _rows(
-                cur, "SELECT count(*) FROM warehouse.transform_audit WHERE finished_at > "
-                "(SELECT finished_at FROM warehouse.transform_audit WHERE run_id = %s)", (run_id,))[0][0]
+                cur,
+                """
+                SELECT count(DISTINCT run_id) FROM staging.kamis_market_prices
+                WHERE loaded_at > (SELECT min(loaded_at) FROM staging.kamis_market_prices WHERE run_id = %s)
+                """,
+                (run_id,),
+            )[0][0]
             ok = in_fact == fact_rows if newer == 0 else in_fact <= fact_rows
             add(CheckResult("warehouse_rows_match_transform", ok,
                             f"fact rows from this run {in_fact}, clean keys {fact_rows}, rows applied {applied}"))
             in_q = _rows(cur, "SELECT count(*) FROM warehouse.quarantine_market_price WHERE run_id = %s", (run_id,))[0][0]
-            add(CheckResult("quarantine_rows_match_transform", in_q == quarantine_rows,
+            add(CheckResult("quarantine_rows_match_transform",
+                            in_q == quarantine_rows if newer == 0 else in_q <= quarantine_rows,
                             f"quarantine rows from this run {in_q}, expected {quarantine_rows}"))
             add(CheckResult("dedup_summary", True,
                             f"staged {staging_rows}, latest-run rows {candidates}, distinct {distinct}, "

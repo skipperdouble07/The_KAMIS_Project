@@ -53,6 +53,40 @@ def test_plan_backfill_and_incremental(pg_conn, run_id, tmp_path):
     assert (tmp_path / "product=3").exists()
 
 
+def test_plan_backfill_keeps_going_past_a_windowed_pager(pg_conn, run_id, tmp_path):
+    """If the pager only links up to page 2 but page 2 is full, fetching continues to page 3."""
+    cfg = Config(source="fixtures", raw_dir=tmp_path)
+    src = FixtureSource(cfg)
+    src.get_page_count = lambda pid: 2
+    slices = plan_product_pages(pg_conn, src, cfg, Product(3, "Wheat"), "backfill", run_id)
+    assert [s["page"] for s in slices] == [1, 2, 3]
+    with pg_conn, pg_conn.cursor() as cur:
+        cur.execute("SELECT pages_planned, all_pages FROM staging.run_product WHERE run_id = %s", (run_id,))
+        assert cur.fetchone() == (3, True)
+
+
+def test_reloading_an_old_run_keeps_its_load_time(pg_conn):
+    page1 = read_export(WHEAT_PAGES[1])
+    load_page(pg_conn, page1, 3, 1, "run_a", "a1")
+    load_page(pg_conn, read_export(WHEAT_PAGES[2]), 3, 2, "run_a", "a2")
+    load_page(pg_conn, page1, 3, 1, "run_b", "b1")
+    load_page(pg_conn, page1, 3, 1, "run_a", "a1")  # retry / clear of the older run
+    with pg_conn, pg_conn.cursor() as cur:
+        cur.execute("SELECT run_id, count(DISTINCT loaded_at), min(loaded_at) FROM staging.kamis_market_prices "
+                    "WHERE run_id IN ('run_a', 'run_b') GROUP BY run_id ORDER BY run_id")
+        (_, n_a, ts_a), (_, n_b, ts_b) = cur.fetchall()
+    assert n_a == 1 and n_b == 1 and ts_a < ts_b
+
+
+def test_plan_partial_fixture_product(pg_conn, run_id, tmp_path):
+    cfg = Config(source="fixtures", raw_dir=tmp_path)
+    slices = plan_product_pages(pg_conn, FixtureSource(cfg), cfg, Product(4, "Rice"), "backfill", run_id)
+    assert [s["page"] for s in slices] == [1]
+    with pg_conn, pg_conn.cursor() as cur:
+        cur.execute("SELECT all_pages FROM staging.run_product WHERE run_id = %s", (run_id,))
+        assert cur.fetchone() == (False,)
+
+
 def test_quality_checks_on_staging(pg_conn, run_id, tmp_path):
     cfg = Config(source="fixtures", raw_dir=tmp_path)
     plan_product_pages(pg_conn, FixtureSource(cfg), cfg, Product(3, "Wheat"), "backfill", run_id)

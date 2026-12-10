@@ -5,7 +5,7 @@ from __future__ import annotations
 from kamis_pipeline import STAGING_COLUMNS
 from kamis_pipeline.extract import ExportFile
 
-_INSERT_COLUMNS = STAGING_COLUMNS + ("product_id", "source_page", "source_row", "source_file", "run_id")
+_INSERT_COLUMNS = STAGING_COLUMNS + ("product_id", "source_page", "source_row", "source_file", "run_id", "loaded_at")
 
 
 def _quoted(cols) -> str:
@@ -17,14 +17,21 @@ def load_page(conn, export: ExportFile, product_id: int, page: int, run_id: str,
 
     The delete and insert run in one transaction, so a retried task never double-loads.
     Duplicate rows from the source are kept; source_row tells them apart.
+    Every row of a run gets the time the run first loaded data as loaded_at, so retrying or
+    clearing an old run never makes its data look newer than a later run's.
     """
     from psycopg2.extras import execute_values
 
-    rows = [
-        tuple(values) + (product_id, page, n, source_file, run_id)
-        for n, values in enumerate(export.rows, start=1)
-    ]
     with conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT coalesce(min(loaded_at), now()) FROM staging.kamis_market_prices WHERE run_id = %s",
+            (run_id,),
+        )
+        run_loaded_at = cur.fetchone()[0]
+        rows = [
+            tuple(values) + (product_id, page, n, source_file, run_id, run_loaded_at)
+            for n, values in enumerate(export.rows, start=1)
+        ]
         cur.execute(
             "DELETE FROM staging.kamis_market_prices WHERE product_id = %s AND source_page = %s AND run_id = %s",
             (product_id, page, run_id),

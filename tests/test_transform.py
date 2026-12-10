@@ -159,3 +159,25 @@ def test_end_to_end_transform_is_idempotent(spark, pg_conn, run_id, monkeypatch)
     rebuilt = transform.run(None, rebuild=True)
     assert rebuilt["fact_rows"] == first["fact_rows"]
     assert count("SELECT count(*) FROM warehouse.fact_market_price") == facts
+
+    # A newer run re-stages Wheat page 1; then the older run is rerun (e.g. cleared in Airflow).
+    # The older run must not overwrite or re-quarantine keys the newer run owns.
+    def snapshot():
+        return (
+            count("SELECT md5(string_agg(row(product_id, classification_id, market_id, date_key, wholesale_price,"
+                  " retail_price, supply_volume, dq_flag, duplicate_count, run_id, source_page, source_row)::text,"
+                  " '|' ORDER BY product_id, classification_id, market_id, date_key)) FROM warehouse.fact_market_price"),
+            count("SELECT md5(string_agg(row(product_id, classification, market, county, price_date, wholesale_price,"
+                  " retail_price, supply_volume, reason, run_id, source_page, source_row)::text, '|'"
+                  " ORDER BY run_id, product_id, source_page, source_row)) FROM warehouse.quarantine_market_price"),
+        )
+
+    newer = run_id + "_next"
+    load_page(pg_conn, read_export(WHEAT_PAGES[0]), 3, 1, newer, "next")
+    transform.run(newer, rebuild=False)
+    after_newer = snapshot()
+    assert count(f"SELECT count(*) FROM warehouse.fact_market_price WHERE run_id = '{newer}'") > 0
+    transform.run(run_id, rebuild=False)
+    assert snapshot() == after_newer
+    transform.run(None, rebuild=True)
+    assert snapshot() == after_newer

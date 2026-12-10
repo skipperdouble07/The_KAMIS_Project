@@ -54,25 +54,26 @@ observations: Wheat page 3 has no retail prices (`" - "`, untrimmed) and no supp
 row is classified `Yellow Maize` (Taveta Retail Market, 2024-09-28); one Wheat page-2 row has
 `Sex = Male`; every price seen is per `Kg`.
 
-### Unverified against the live site
+### What has been checked against the live site
 
-The build environment could not reach kamis.kilimo.go.ke (TCP connections time out; other sites
-work), so **nothing in the HTTP path has been run against the live site.** What is known and
-assumed:
+The build environment cannot reach kamis.kilimo.go.ke (TCP connections time out; other sites
+work), so the HTTP code path has **not been run against the live site**. A copy of the live Wheat
+page (`KAMIS_wheat.html`, saved from Kenya with a plain `Invoke-WebRequest`) and an export link
+copied from the site were used instead:
 
 | Item | Status | Default (override with env var) |
 |---|---|---|
-| Export URL | Shape reported by the user from the live site: `/site/market/3000?product=3&per_page=3000&export=excel` | `KAMIS_EXPORT_URL_TEMPLATE={base}/site/market/{offset}?product={product_id}&per_page={per_page}&export=excel` |
-| Page URL / paging | **Assumed** CodeIgniter-style: the path segment is the row offset (`/site/market/3000` = page 2) | `KAMIS_PAGE_URL_TEMPLATE={base}/site/market/{offset}?product={product_id}&per_page={per_page}` |
-| Page count | Read from the pager links using the page URL template; if there is no pager, pages are fetched until one has < 3000 rows | — |
-| Product dropdown | **Assumed** a `<select>` whose name or id contains `product`, option value = product ID | — |
-| Plain HTTP works | **Unknown.** If the export response is not an .xlsx, the Playwright fallback opens the page in headless Chromium and clicks "Export to Excel" | `KAMIS_PLAYWRIGHT=auto\|always\|never` |
+| Product dropdown | **Checked** (saved page): `<select name="product" id="selProduct">`, 190 products, value = product ID (e.g. 1 Dry Maize, 3 Wheat, 4 Rice, 273 Dragon Fruit) | — |
+| Paging | **Checked** (saved page): CodeIgniter pager; page 1 is `/site/market?product=3&per_page=3000`, page N is `/site/market/<(N-1)*3000>?...` | `KAMIS_PAGE_URL_TEMPLATE={base}/site/market{offset_segment}?product={product_id}&per_page={per_page}` |
+| Export URL | **Checked** (saved page + link copied from page 2): the page URL plus `&export=excel` | `KAMIS_EXPORT_URL_TEMPLATE={base}/site/market{offset_segment}?product={product_id}&per_page={per_page}&export=excel` |
+| Page count | Highest page in the pager links. The last linked page is always downloaded to confirm it is short; if it is full, fetching continues until a short page (the pager may show only a window of links) | — |
+| Plain HTTP works | Page HTML: yes (fetched without a browser). Export download with plain HTTP: **not yet confirmed**. If the response is not an .xlsx, the Playwright fallback opens the page in headless Chromium and clicks "Export to Excel" | `KAMIS_PLAYWRIGHT=auto\|always\|never` |
+| Reachability from outside Kenya | **Fails** from the build environment; run the pipeline from a network that can reach the site | — |
 
-Templates accept `{base}`, `{product_id}`, `{per_page}`, `{page}` (1-based) and `{offset}`
-(`(page-1)*per_page`). If paging turns out to be `?page=N`, set
-`KAMIS_PAGE_URL_TEMPLATE='{base}/site/market?product={product_id}&per_page={per_page}&page={page}'`
-and the matching export template; the pager parser follows the template. The Playwright fallback
-needs `pip install playwright && playwright install --with-deps chromium` (not in the image by default).
+Templates accept `{base}`, `{product_id}`, `{per_page}`, `{page}` (1-based), `{offset}`
+(`(page-1)*per_page`) and `{offset_segment}` (empty on page 1, `/<offset>` after). The pager parser
+follows the page template. The Playwright fallback needs
+`pip install playwright && playwright install --with-deps chromium` (not in the image by default).
 
 Politeness: one request at a time per task (`KAMIS_REQUEST_DELAY`, default 1 s), at most
 `KAMIS_MAX_PARALLEL_PAGES` (default 3) concurrent tasks via the `kamis_http` pool, retries with
@@ -88,6 +89,8 @@ exponential backoff on 429/5xx, and a descriptive `KAMIS_USER_AGENT`.
   transaction, so task retries never double-load.
 - Incremental runs re-stage recent records that earlier runs already staged. That is expected; the
   transform keeps the latest run's version.
+- All rows of a run share one `loaded_at`: the time the run first loaded data. Retrying or clearing
+  an old run keeps that time, so its data never looks newer than a later run's.
 - `staging.load_audit` (one row per page: rows read/inserted, first/last/min/max date, sort order,
   file hash) and `staging.run_product` (pages planned per product per run) feed the DQ checks.
 
@@ -125,7 +128,8 @@ Reads staging over JDBC (only the current run's rows, or everything with `--rebu
   (`YYYY-MM-DD`).
 - Normalises whitespace in all text; `-`/blank in Classification, Grade, Sex → `N/A` member.
 - **Business key:** product, classification, grade, sex, market, county, date.
-- **Latest version wins:** per key, only rows from the most recent run that staged it are used.
+- **Latest version wins:** per key, only rows from the most recent run (by `loaded_at`) that staged
+  it are used. Rerunning an older run never overwrites or re-quarantines keys a newer run owns.
 - **Exact duplicates** collapse to one row (`duplicate_count` keeps how many source rows there were).
 - **Same key, different values** (e.g. two supply volumes) are **not guessed**: every variant goes
   to `warehouse.quarantine_market_price` (`reason = conflicting_values`) and the key is left out of
@@ -243,7 +247,12 @@ The integration tests drop and recreate the `staging` and `warehouse` schemas: p
 - **Sort stability while paging:** if new rows are published during a backfill, page boundaries
   shift. Rows then appear twice (collapsed as duplicates) or, in the worst case, are skipped
   until the next run; the page-boundary DQ check catches order breaks but not every shift.
-- **Rule for same-key rows with different values** is not agreed; they wait in quarantine.
+- **Rule for same-key rows with different values** is not agreed; they wait in quarantine. In the
+  sample files this is common: 140 keys (447 rows, about 3.5% of rows) have two or more rows for the
+  same product, classification, market and date with different prices or supply volumes, usually
+  on adjacent rows (e.g. Dry Maize, Ahero, 2026-03-03: supply 2000 vs 25000 at the same prices).
+  They may be separate traders' reports; averaging, keeping the first row, or adding a row number
+  to the key are all possible rules.
 - **Units:** only `Kg` seen so far; other products may use other units (flagged `unit_not_kg`).
 - **Retention and location of raw files** (local volume vs object storage) to be decided.
 - **Refresh time:** latest data seen is dated the previous day; the 06:00 EAT schedule is a guess.

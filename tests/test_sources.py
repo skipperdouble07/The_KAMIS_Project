@@ -1,9 +1,9 @@
-"""Source tests. The HTML snippets are SYNTHETIC: they encode our assumptions about the KAMIS
-markup, which could not be checked against the live site from the build environment."""
+"""Source tests. KAMIS_wheat.html is a real copy of the live Wheat page (saved by the user from
+Kenya); PAGE_HTML is a synthetic page used for edge cases."""
 
 import pytest
 
-from kamis_pipeline.config import Config, raw_page_path
+from kamis_pipeline.config import Config, format_url, raw_page_path
 from kamis_pipeline.extract import (
     ExportValidationError,
     FixtureSource,
@@ -15,7 +15,9 @@ from kamis_pipeline.extract import (
     parse_products,
     read_export,
 )
-from tests.conftest import WHEAT_PAGES
+from tests.conftest import REPO, WHEAT_PAGES
+
+REAL_HTML = (REPO / "KAMIS_wheat.html").read_text(encoding="utf-8")
 
 PAGE_HTML = """
 <form><select name="product" id="product">
@@ -23,7 +25,7 @@ PAGE_HTML = """
   <option value="1">Dry Maize</option><option value="3">Wheat</option>
   <option value="4">Rice</option><option value="273">Dragon Fruit</option>
 </select></form>
-<a href="/site/market_export?product=3&per_page=3000&page=1">Export to Excel</a>
+<a href="/site/market_export?product=3&per_page=3000">Export to Excel</a>
 <ul class="pagination">
   <li><a href="https://kamis.kilimo.go.ke/site/market?product=3&per_page=3000">1</a></li>
   <li><a href="https://kamis.kilimo.go.ke/site/market/3000?product=3&per_page=3000">2</a></li>
@@ -31,6 +33,20 @@ PAGE_HTML = """
   <li><a href="https://kamis.kilimo.go.ke/site/market/6000?product=3&per_page=3000">&raquo;</a></li>
 </ul>
 """
+
+
+def test_real_page_products():
+    products = parse_products(REAL_HTML)
+    assert len(products) == 190
+    ids = {p.product_id: p.name for p in products}
+    assert {1: "Dry Maize", 3: "Wheat", 4: "Rice", 273: "Dragon Fruit"}.items() <= ids.items()
+
+
+def test_real_page_pager_and_export_link():
+    cfg = Config()
+    assert parse_page_count(REAL_HTML, cfg.page_url_template, 3000) == 3  # Wheat: 3 pages
+    page1 = format_url(cfg.page_url_template, cfg.base_url, 3, 1, 3000)
+    assert find_export_url(REAL_HTML, page1) == format_url(cfg.export_url_template, cfg.base_url, 3, 1, 3000)
 
 
 def test_parse_products_reads_dropdown():
@@ -49,17 +65,19 @@ def test_parse_page_count_query_page():
 
 def test_find_export_url_resolves_relative_link():
     url = find_export_url(PAGE_HTML, "https://kamis.kilimo.go.ke/site/market?product=3")
-    assert url == "https://kamis.kilimo.go.ke/site/market_export?product=3&per_page=3000&page=1"
+    assert url == "https://kamis.kilimo.go.ke/site/market_export?product=3&per_page=3000"
 
 
 def test_page_and_export_url_templates():
     cfg = Config()
     src = HttpSource(cfg)
-    assert src.page_url(3, 1) == "https://kamis.kilimo.go.ke/site/market/0?product=3&per_page=3000"
+    assert src.page_url(3, 1) == "https://kamis.kilimo.go.ke/site/market?product=3&per_page=3000"
     assert src.page_url(3, 2) == "https://kamis.kilimo.go.ke/site/market/3000?product=3&per_page=3000"
     # export link shape reported from the live site for Wheat page 2
-    assert cfg.export_url_template.format(base=cfg.base_url, product_id=3, per_page=3000, page=2, offset=3000) == (
+    assert format_url(cfg.export_url_template, cfg.base_url, 3, 2, 3000) == (
         "https://kamis.kilimo.go.ke/site/market/3000?product=3&per_page=3000&export=excel")
+    assert format_url(cfg.export_url_template, cfg.base_url, 3, 1, 3000) == (
+        "https://kamis.kilimo.go.ke/site/market?product=3&per_page=3000&export=excel")
 
 
 def test_http_fetch_export_uses_template(monkeypatch):
@@ -87,7 +105,7 @@ def test_http_fetch_export_uses_discovered_link(monkeypatch):
 
     def fake_get(url):
         calls.append(url)
-        return Resp(text=PAGE_HTML) if "/site/market/" in url else Resp(content=xlsx)
+        return Resp(content=xlsx) if "market_export" in url else Resp(text=PAGE_HTML)
 
     monkeypatch.setattr(src, "_get", fake_get)
     assert src.fetch_export(3, 1) == xlsx

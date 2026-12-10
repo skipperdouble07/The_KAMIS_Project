@@ -31,8 +31,15 @@ def plan_product_pages(conn, source: Source, cfg: Config, product: Product, mode
         return raw_page_path(cfg, run_id, pid, page)
 
     if mode == "backfill" and page_count is not None:
-        pages = list(range(1, page_count + 1))
-        reached_end = True
+        pages = list(range(1, page_count))
+        # The pager may only show a window of page links, so confirm the last linked page is
+        # short; if it is full, keep fetching until a short page appears.
+        reached_end = False
+        for page, _path, export in iter_pages_until_short(source, pid, cfg.per_page, dest, start=page_count):
+            pages.append(page)
+            reached_end = len(export.rows) < cfg.per_page
+            if page >= page_count and not source.is_complete(pid):
+                break
     else:
         if mode == "incremental":
             last = last_loaded_date(conn, pid, run_id)

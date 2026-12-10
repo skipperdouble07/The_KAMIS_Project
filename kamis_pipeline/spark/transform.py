@@ -94,7 +94,7 @@ def clean(df: DataFrame) -> DataFrame:
 
 def latest_run_only(df: DataFrame) -> DataFrame:
     """Keep, for each business key, only the rows from the most recent run that staged it."""
-    run_ts = F.max("loaded_at").over(Window.partitionBy("run_id"))
+    run_ts = F.min("loaded_at").over(Window.partitionBy("run_id"))
     ranked = df.withColumn("run_ts", run_ts).withColumn(
         "run_rank", F.dense_rank().over(Window.partitionBy(*KEY_COLS).orderBy(F.col("run_ts").desc()))
     )
@@ -275,7 +275,22 @@ APPLY_SQL = {
         SELECT product_id, product_name, classification, grade, sex, market, county, price_date, raw_date,
             wholesale_price, wholesale_unit, retail_price, retail_unit, supply_volume, reason, dq_flag,
             duplicate_count, run_id, source_page, source_row, source_loaded_at
-        FROM warehouse._batch_quarantine
+        FROM warehouse._batch_quarantine b
+        -- rerun of an older run: skip keys that a newer run already loaded (clean or conflicting)
+        WHERE NOT EXISTS (
+            SELECT 1 FROM warehouse.quarantine_market_price q
+            WHERE q.reason = 'conflicting_values' AND q.source_loaded_at > b.source_loaded_at
+              AND q.product_id = b.product_id AND q.classification = b.classification
+              AND q.grade = b.grade AND q.sex = b.sex AND q.market = b.market
+              AND q.county = b.county AND q.price_date = b.price_date)
+          AND NOT EXISTS (
+            SELECT 1 FROM warehouse.fact_market_price f
+            JOIN warehouse.dim_classification c ON c.classification_id = f.classification_id
+            JOIN warehouse.dim_market m ON m.market_id = f.market_id
+            WHERE f.source_loaded_at > b.source_loaded_at AND f.product_id = b.product_id
+              AND c.classification = b.classification AND c.grade = b.grade AND c.sex = b.sex
+              AND m.market = b.market AND m.county = b.county
+              AND f.date_key = to_char(b.price_date, 'YYYYMMDD')::int)
     """,
 }
 
