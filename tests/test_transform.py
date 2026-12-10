@@ -108,6 +108,25 @@ def test_latest_run_wins(spark):
     assert fact["Embu Town"].run_id == "r1"
 
 
+def test_partial_run_boundary_date_is_not_published(spark):
+    """r2 stopped on a page ending with 2026-12-09, so it holds only one of the two conflicting
+    variants of that date; r1's conflict must stand instead of r2's half."""
+    from kamis_pipeline.spark.transform import build_batches
+
+    df = staged_df(spark, [
+        (raw(supply="100"), 4, 1, 1, "r1", T1),
+        (raw(supply="200"), 4, 1, 2, "r1", T1),
+        (raw(supply="100"), 4, 1, 1, "r2", T2),
+        (raw(date="2026-12-10", market="Embu Town"), 4, 1, 2, "r2", T2),
+    ])
+    assert {r.market for r in build_batches(df)["fact"].collect()} == {"Ahero", "Embu Town"}
+    boundaries = spark.createDataFrame([("r2", 4, "2026-12-09")], "run_id string, product_id int, boundary_date string")
+    b = build_batches(df, boundaries)
+    assert [(r.market, r.run_id) for r in b["fact"].collect()] == [("Embu Town", "r2")]
+    assert sorted((r.run_id, r.reason) for r in b["quarantine"].collect()) == [
+        ("r1", "conflicting_values"), ("r1", "conflicting_values")]
+
+
 def test_wheat_fixture_counts(spark):
     from kamis_pipeline.spark.transform import build_batches
 

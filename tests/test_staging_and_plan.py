@@ -2,7 +2,7 @@
 
 from kamis_pipeline.config import Config
 from kamis_pipeline.extract import FixtureSource, Product, read_export
-from kamis_pipeline.load_staging import load_page
+from kamis_pipeline.load_staging import last_loaded_date, load_page, record_run_product
 from kamis_pipeline.plan import plan_product_pages
 from kamis_pipeline.quality import run_checks
 from tests.conftest import WHEAT_PAGES
@@ -104,3 +104,25 @@ def test_quality_checks_on_staging(pg_conn, run_id, tmp_path):
         cur.execute("DELETE FROM staging.kamis_market_prices WHERE run_id = %s AND source_page = 2 AND source_row <= 5", (run_id,))
     results = {r.name: r for r in run_checks(pg_conn, run_id, 3000)}
     assert not results["export_vs_staging_row_counts"].ok
+
+
+def test_watermark_ignores_runs_with_missing_pages(pg_conn, run_id):
+    record_run_product(pg_conn, run_id, 3, "Wheat", "backfill", 3, True, None)
+    load_page(pg_conn, read_export(WHEAT_PAGES[0]), 3, 1, run_id, "p1")  # pages 2-3 failed
+    assert last_loaded_date(pg_conn, 3, "next") is None
+    for page in (2, 3):
+        load_page(pg_conn, read_export(WHEAT_PAGES[page - 1]), 3, page, run_id, f"p{page}")
+    assert last_loaded_date(pg_conn, 3, "next") == "2026-12-09"
+
+
+def test_replanned_run_uses_only_earlier_runs_and_drops_extra_pages(pg_conn, run_id):
+    record_run_product(pg_conn, run_id, 3, "Wheat", "incremental", 2, False, None)
+    for page in (1, 2):
+        load_page(pg_conn, read_export(WHEAT_PAGES[page - 1]), 3, page, run_id, f"p{page}")
+    record_run_product(pg_conn, run_id + "_later", 3, "Wheat", "incremental", 1, False, None)
+    load_page(pg_conn, read_export(WHEAT_PAGES[0]), 3, 1, run_id + "_later", "l1")
+    # clearing the earlier run: the later run must not move its watermark
+    assert last_loaded_date(pg_conn, 3, run_id) is None
+    record_run_product(pg_conn, run_id, 3, "Wheat", "incremental", 1, False, None)
+    assert _count(pg_conn, "SELECT count(*) FROM staging.load_audit WHERE run_id = %s", (run_id,)) == 1
+    assert _count(pg_conn, "SELECT count(*) FROM staging.kamis_market_prices WHERE run_id = %s", (run_id,)) == 3000

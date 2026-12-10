@@ -89,7 +89,7 @@ exponential backoff on 429/5xx, and a descriptive `KAMIS_USER_AGENT`.
   transaction, so task retries never double-load.
 - Incremental runs re-stage recent records that earlier runs already staged. That is expected; the
   transform keeps the latest run's version.
-- All rows of a run share one `loaded_at`: the time the run first loaded data. Retrying or clearing
+- All rows of a run share one `loaded_at`: the time the run was first planned. Retrying or clearing
   an old run keeps that time, so its data never looks newer than a later run's.
 - `staging.load_audit` (one row per page: rows read/inserted, first/last/min/max date, sort order,
   file hash) and `staging.run_product` (pages planned per product per run) feed the DQ checks.
@@ -106,8 +106,9 @@ ensure_tables ─▶ get_products ─▶ probe_pages[product] ─▶ build_slice
 3. `probe_pages` (mapped over products):
    - `backfill`: every page, count from the pager.
    - `incremental`: page 1, then the next page while the fetched page has no row older than the
-     product's last loaded date, so a busy period can't leave a gap. A product with no earlier data
-     gets every page. Pages downloaded while probing are cached and reused by step 4.
+     product's last loaded date, so a busy period can't leave a gap. The last loaded date only
+     counts earlier runs that loaded every page they planned, so a failed run's gap is refetched.
+     A product with no earlier data gets every page. Pages downloaded while probing are cached and reused by step 4.
 4. `build_slices` flattens the per-product lists into `(product, page)` slices.
 5. `extract_and_load_page` (mapped over slices): download → validate → write raw file → load staging.
    Only paths and counts go through XCom.
@@ -130,6 +131,9 @@ Reads staging over JDBC (only the current run's rows, or everything with `--rebu
 - **Business key:** product, classification, grade, sex, market, county, date.
 - **Latest version wins:** per key, only rows from the most recent run (by `loaded_at`) that staged
   it are used. Rerunning an older run never overwrites or re-quarantines keys a newer run owns.
+- **Boundary date of a partial run is held back:** when a run stopped before the last page
+  (incremental, or a partial source), rows dated the oldest date on its last page may continue on
+  the next page, so that run's rows for that date are not used; earlier runs' versions stay.
 - **Exact duplicates** collapse to one row (`duplicate_count` keeps how many source rows there were).
 - **Same key, different values** (e.g. two supply volumes) are **not guessed**: every variant goes
   to `warehouse.quarantine_market_price` (`reason = conflicting_values`) and the key is left out of
@@ -198,7 +202,9 @@ docker compose exec airflow-scheduler bash -c 'KAMIS_PG_HOST=kamis-db KAMIS_PG_D
   spark-submit --jars $KAMIS_JDBC_JAR /opt/kamis/kamis_pipeline/spark/transform.py --rebuild'
 ```
 
-The warehouse database is exposed on `localhost:5433` (user/password/db `kamis`).
+The warehouse database is exposed on `localhost:5433` (user/password/db `kamis`). Both ports are
+bound to 127.0.0.1; change the default passwords (`KAMIS_DB_PASSWORD`, `AIRFLOW_ADMIN_PASSWORD`)
+before exposing them. Passwords must be URL-safe (they are embedded in `AIRFLOW_CONN_KAMIS_POSTGRES`).
 
 ### Configuration
 
