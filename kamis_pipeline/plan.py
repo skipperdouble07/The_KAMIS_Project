@@ -62,6 +62,7 @@ def plan_product_pages(conn, source: Source, cfg: Config, product: Product, mode
                 break
 
     all_pages = reached_end and source.is_complete(pid)
-    record_run_product(conn, run_id, pid, product.name, mode, len(pages), all_pages, last)
+    planned = record_run_product(conn, run_id, pid, product.name, mode, len(pages), all_pages, last)
+    pages = list(range(1, max(planned, len(pages)) + 1))
     log.info("product %s (%s): mode=%s pages=%s all_pages=%s last_loaded=%s", pid, product.name, mode, pages, all_pages, last)
     return [{"product_id": pid, "product_name": product.name, "page": p} for p in pages]

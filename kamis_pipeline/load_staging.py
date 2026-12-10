@@ -79,14 +79,12 @@ def load_page(conn, export: ExportFile, product_id: int, page: int, run_id: str,
 
 
 def record_run_product(conn, run_id: str, product_id: int, product_name: str, mode: str,
-                       pages_planned: int, all_pages: bool, last_loaded_date: str | None) -> None:
+                       pages_planned: int, all_pages: bool, last_loaded_date: str | None) -> int:
+    """Record a run's plan for a product and return its pages_planned.
+
+    A re-planned (cleared) run never shrinks: its earlier pages may already back warehouse facts.
+    """
     with conn, conn.cursor() as cur:
-        # a re-planned (cleared) run may plan fewer pages: drop its slices beyond the plan
-        for table in ("staging.kamis_market_prices", "staging.load_audit"):
-            cur.execute(
-                f"DELETE FROM {table} WHERE run_id = %s AND product_id = %s AND source_page > %s",
-                (run_id, product_id, pages_planned),
-            )
         cur.execute(
             """
             INSERT INTO staging.run_product (run_id, product_id, product_name, mode, pages_planned,
@@ -94,11 +92,15 @@ def record_run_product(conn, run_id: str, product_id: int, product_name: str, mo
             VALUES (%s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (run_id, product_id) DO UPDATE SET
                 product_name = EXCLUDED.product_name, mode = EXCLUDED.mode,
-                pages_planned = EXCLUDED.pages_planned, all_pages = EXCLUDED.all_pages,
+                pages_planned = greatest(run_product.pages_planned, EXCLUDED.pages_planned),
+                all_pages = CASE WHEN run_product.pages_planned > EXCLUDED.pages_planned
+                                 THEN run_product.all_pages ELSE EXCLUDED.all_pages END,
                 last_loaded_date = EXCLUDED.last_loaded_date
+            RETURNING pages_planned
             """,
             (run_id, product_id, product_name, mode, pages_planned, all_pages, last_loaded_date),
         )
+        return cur.fetchone()[0]
 
 
 def last_loaded_date(conn, product_id: int, exclude_run_id: str) -> str | None:
